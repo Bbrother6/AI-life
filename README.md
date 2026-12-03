@@ -1,4 +1,4 @@
-# Bbro 硅基分身 · 微信 AI 托管回复
+# AI life · 微信 AI 托管回复
 
 给 Windows 版微信做一个"代理回复"程序：人不在电脑前时，由 AI 分身替他回消息。
 
@@ -45,7 +45,7 @@
 
 ```powershell
 git clone <this repo>
-cd bbro-weixin-ai
+cd AI-life
 copy config.example.json config.json
 # 编辑 config.json，填入你的 DeepSeek API Key
 ```
