@@ -1,0 +1,17 @@
+# 这些是运行时产物或隐私数据，永远不进仓库
+config.json
+state.json
+已发.txt
+日志.txt
+*.log
+*.png
+*.jpg
+stickers/
+
+# 梗库（体积大，且属于第三方数据）
+memes.db
+
+# 系统垃圾
+.DS_Store
+Thumbs.db
+desktop.ini

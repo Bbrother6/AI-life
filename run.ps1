@@ -1,0 +1,499 @@
+﻿param(
+    [int]$GateSeconds = 300,        # 消息到达后等多久才回
+    [int]$IdleSeconds = 300,        # 电脑空闲多久才动手
+    [int]$ActionIdleSeconds = 180,  # 电脑空闲多久才允许动鼠标
+    [int]$StaleSeconds = 7200,      # 超过多久作废
+    [int]$MaxReplies = 20,          # 单个会话最多回几条（到顶前一句道别）
+    [string]$StartTime = '07:00',
+    [string]$EndTime = '24:00',
+    [switch]$Test,
+    [switch]$NoSend,
+    [int]$Seconds = 0,              # 0 = 一直跑
+    [int]$AssumeIdle = 0            # 测试用：假装已经空闲这么久
+)
+
+# 微信 AI 分身主循环
+#   1) 看左侧聊天图标上的红点
+#   2) 有红点 → 点输入框；红点没了说明就是当前会话
+#   3) 没没 → 双击图标 → 滚到顶 → 在列表里找红点那一行 → 点开（找不到点首行，最多两次）
+#   4) 读标题判断私聊/群聊，群聊必须 @Bbro
+#   5) 读最后一条 → 黑名单/广告过滤 → 进队列
+#   6) 门控到期 → 核对标题 → 生成 → 发送（到上限前一句道别）
+
+$ErrorActionPreference = 'Continue'
+$root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$autoScript = Join-Path $root 'auto.ps1'
+if ($Test) { $GateSeconds = 15; $IdleSeconds = 5 }
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Globalization.Language, Windows.Globalization, ContentType = WindowsRuntime] | Out-Null
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+using System.Text;
+public class App {
+    public delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint dx, uint dy, uint d, IntPtr e);
+    [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
+    [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);
+    [DllImport("kernel32.dll")] public static extern uint GetTickCount();
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint a);
+    public static bool PointOn(IntPtr h, int x, int y) {
+        POINT p; p.X = x; p.Y = y;
+        IntPtr w = WindowFromPoint(p);
+        return w != IntPtr.Zero && GetAncestor(w, 2) == h;
+    }
+    public struct RECT { public int Left, Top, Right, Bottom; }
+    public struct POINT { public int X; public int Y; }
+    public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
+
+    public static IntPtr Find() {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, l) => {
+            if (!IsWindowVisible(h)) return true;
+            RECT r; GetWindowRect(h, out r);
+            if (r.Right - r.Left < 600) return true;
+            var c = new StringBuilder(256); GetClassName(h, c, 256);
+            if (c.ToString().IndexOf("Qt51514") < 0) return true;
+            found = h; return false;
+        }, IntPtr.Zero);
+        return found;
+    }
+    static DateTime _lastSelf = DateTime.MinValue;
+    static void MarkSelf() { _lastSelf = DateTime.Now; }
+    public static bool UserActive() {
+        LASTINPUTINFO li = new LASTINPUTINFO();
+        li.cbSize = (uint)Marshal.SizeOf(li);
+        if (!GetLastInputInfo(ref li)) return false;
+        uint nowT = (uint)Environment.TickCount;
+        double idle = (nowT - li.dwTime) / 1000.0;
+        double since = (_lastSelf == DateTime.MinValue) ? 9999 : (DateTime.Now - _lastSelf).TotalSeconds;
+        return (idle < since - 0.3) && (idle < 3.0);
+    }
+    public static void Click(int x, int y) {
+        MarkSelf();
+        SetCursorPos(x, y); System.Threading.Thread.Sleep(170);
+        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(80);
+        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+    }
+    public static void DblClick(int x, int y) {
+        Click(x, y); System.Threading.Thread.Sleep(60);
+        mouse_event(0x0002, 0, 0, 0, IntPtr.Zero); System.Threading.Thread.Sleep(60);
+        mouse_event(0x0004, 0, 0, 0, IntPtr.Zero);
+    }
+    public static void Wheel(int delta) { MarkSelf(); mouse_event(0x0800, 0, 0, (uint)delta, IntPtr.Zero); }
+    public static int[] RGB(int x, int y) {
+        using (Bitmap b = new Bitmap(1, 1)) {
+            using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(x, y, 0, 0, new Size(1, 1));
+            Color c = b.GetPixel(0, 0);
+            return new int[]{ c.R, c.G, c.B };
+        }
+    }
+    public static string CursorKey() { POINT p; GetCursorPos(out p); return p.X + "," + p.Y; }
+    public static IntPtr Fore() { return GetForegroundWindow(); }
+    public static int[] SaveCursor() { POINT p; GetCursorPos(out p); return new int[]{ p.X, p.Y }; }
+    public static void RestoreCursor(int x, int y) { SetCursorPos(x, y); }
+    public static int RedPixels(int x, int y, int w, int ht) {
+        using (Bitmap b = new Bitmap(w, ht)) {
+            using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(x, y, 0, 0, new Size(w, ht));
+            int n = 0;
+            for (int yy = 0; yy < ht; yy += 2)
+                for (int xx = 0; xx < w; xx += 2) {
+                    Color c = b.GetPixel(xx, yy);
+                    if (c.R > 180 && c.G < 100 && c.B < 100) n++;
+                }
+            return n;
+        }
+    }
+    public static void KeepAwake() { SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002); }
+    public static int Idle() {
+        LASTINPUTINFO li = new LASTINPUTINFO();
+        li.cbSize = (uint)Marshal.SizeOf(li);
+        if (!GetLastInputInfo(ref li)) return 0;
+        uint nowU = GetTickCount();
+        return (int)((nowU - li.dwTime) / 1000);
+    }
+    public static string Grab(int x, int y, int w, int ht, string p) {
+        using (Bitmap b = new Bitmap(w, ht)) {
+            using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(x, y, 0, 0, new Size(w, ht));
+            b.Save(p, ImageFormat.Png);
+        }
+        return "ok";
+    }
+}
+"@ -ReferencedAssemblies System.Drawing
+
+[void][App]::SetProcessDpiAwarenessContext([IntPtr](-4))
+$h = [App]::Find()
+if ($h -eq [IntPtr]::Zero) { Write-Host "找不到微信窗口"; exit 1 }
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($op, $t) {
+    $m = $asTaskGeneric.MakeGenericMethod($t); $task = $m.Invoke($null, @($op))
+    $task.Wait(-1) | Out-Null; $task.Result
+}
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('zh-Hans-CN'))
+$tmp = Join-Path $env:TEMP ("run_{0}.png" -f (Get-Random))
+
+function Flat([string]$s) { return ($s -replace '(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])', '').Trim() }
+
+function Get-Rect {
+    $r = New-Object App+RECT
+    [void][App]::GetWindowRect($h, [ref]$r)
+    return $r
+}
+
+function Ocr-Shot($x, $y, $w, $ht) {
+    [void][App]::Grab($x, $y, $w, $ht, $tmp)
+    $fs = [System.IO.File]::OpenRead($tmp)
+    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $fs.Dispose()
+    return Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+}
+
+function Safe-Click($r, $fx, $fy, $label) {
+    if ([App]::UserActive()) { Write-Host "[让路] 你在操作，这次不动鼠标"; return $false }
+    # 只有确认这个点属于微信才点，否则先抬窗口再试，仍不行就放弃
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    $x = $r.Left + [int]($w * $fx)
+    $y = $r.Top + [int]($ht * $fy)
+    if (-not [App]::PointOn($h, $x, $y)) {
+        [void][App]::SetForegroundWindow($h)
+        Start-Sleep -Milliseconds 400
+        if (-not [App]::PointOn($h, $x, $y)) {
+            Write-Host "[挡住] $label 那个点不属于微信，跳过不点"
+            return $false
+        }
+    }
+    [App]::Click($x, $y)
+    return $true
+}
+function Count-Red($r) {
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    return [App]::RedPixels(($r.Left + [int]($w*0.030)), ($r.Top + [int]($ht*0.105)), [int]($w*0.045), [int]($ht*0.045))
+}
+
+function Get-Title($r) {
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    $x = $r.Left + [int]($w*0.32); $y = $r.Top + [int]($ht*0.040)
+    $cw = [int]($w*0.46); $ch = [int]($ht*0.040)
+    $src = New-Object System.Drawing.Bitmap($cw, $ch)
+    $g = [System.Drawing.Graphics]::FromImage($src)
+    $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($cw, $ch)))
+    $g.Dispose()
+    $dst = New-Object System.Drawing.Bitmap(($cw*2), ($ch*2))
+    $g2 = [System.Drawing.Graphics]::FromImage($dst)
+    $g2.InterpolationMode = 'HighQualityBicubic'
+    $g2.DrawImage($src, 0, 0, $dst.Width, $dst.Height)
+    $g2.Dispose()
+    $dst.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
+    $dst.Dispose(); $src.Dispose()
+    $fs = [System.IO.File]::OpenRead($tmp)
+    $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($fs)
+    $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $fs.Dispose()
+    $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+    if ($null -eq $res -or $null -eq $res.Lines -or $res.Lines.Count -eq 0) { return "" }
+    return Flat "$($res.Lines[0].Text)"
+}
+
+function Find-RedRow($r) {
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    $x0 = $r.Left + [int]($w*0.02); $y0 = $r.Top + [int]($ht*0.06)
+    $xw = [int]($w*0.28); $yh = [int]($ht*0.88)
+    $bmp = New-Object System.Drawing.Bitmap($xw, $yh)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($x0, $y0, 0, 0, (New-Object System.Drawing.Size($xw, $yh)))
+    $g.Dispose()
+    $rows = @{}
+    for ($yy = 0; $yy -lt $yh; $yy += 2) {
+        $cnt = 0
+        for ($xx = 0; $xx -lt $xw; $xx += 2) {
+            $c = $bmp.GetPixel($xx, $yy)
+            if ($c.R -gt 180 -and $c.G -lt 100 -and $c.B -lt 100) { $cnt++ }
+        }
+        if ($cnt -ge 3) { $rows[$yy] = $cnt }
+    }
+    $bmp.Dispose()
+    if ($rows.Count -eq 0) { return $null }
+    $first = ($rows.Keys | Sort-Object)[0]
+    return $y0 + $first + 8
+}
+
+function Read-Last($r) {
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    $x = $r.Left + [int]($w*0.32); $y = $r.Top + [int]($ht*0.06)
+    $cw = [int]($w*0.66); $ch = [int]($ht*0.80)
+    $res = Ocr-Shot $x $y $cw $ch
+    if ($null -eq $res -or $null -eq $res.Lines) { return $null }
+    $last = $null
+    foreach ($l in $res.Lines) {
+        $w0 = @($l.Words)[0]; $bb = $w0.BoundingRect
+        $t = Flat "$($l.Text)"
+        if ($t.Length -lt 1) { continue }
+        $bare = $t -replace '\s', ''
+        if ($bare -match '^\d{1,2}[:：]\d{2}$') { continue }
+        if ($bare -match '^\d{1,2}\D\d{2}$') { continue }
+        if ($bare -match '^(星期|周)[一二三四五六日天]$') { continue }
+        if ($t -match '年|月|日|昨天|星期|今天') { continue }
+        if ($t -match '撤回了一条消息|拍了拍|加入了群聊|退出了群聊|修改群名|邀请') { continue }
+        if ($t -match '直播|关注|推荐|订阅') { continue }
+        $right = [int]$bb.X + [int]$bb.Width
+        # 自己发的是绿气泡，别人是白/灰气泡——取文字左侧的气泡底色判断
+        $px = [int]($x + $bb.X) - 6
+        $py = [int]($y + $bb.Y) + [int]($bb.Height / 2)
+        $rgb = [App]::RGB($px, $py)
+        $isSelf = ($rgb[1] -gt 140 -and $rgb[1] -gt $rgb[0] -and $rgb[1] -gt $rgb[2])
+        $cand = [pscustomobject]@{ Text = $t; Self = $isSelf; Y = [int]$bb.Y }
+        if (-not $last -or $cand.Y -gt $last.Y) { $last = $cand }
+    }
+    return $last
+}
+
+function Test-ShouldReply($title, $text) {
+    $t2 = ($title -replace '\s', '')
+    $isGroup = ($t2 -match '[（(]\d+[)）]')
+    if (-not $isGroup) { return $true }
+    return ($text -match '@\s*Bbro')
+}
+
+$blackFile = Join-Path $root '黑名单.txt'
+$blacklist = @()
+if (Test-Path $blackFile) {
+    $blacklist = Get-Content $blackFile -Encoding UTF8 | Where-Object { $_.Trim() -ne '' -and $_ -notmatch '^#' }
+}
+$adWords = '直播|推荐|元|优惠|限时|领取|点击|红包|活动|折扣|包邮|特价|秒杀|券|外卖|返利|抽奖|小程序|会员|充值'
+
+$pending = $null
+$lastSeen = ''
+$script:lastActivity = Get-Date
+$script:lastRedCheck = (Get-Date).AddMinutes(-10)
+$script:lastCursor = [App]::CursorKey()
+$script:lastFore = [App]::Fore().ToString()
+$lastOpenTry = (Get-Date).AddMinutes(-10)
+$counts = @{}
+$sendScript = Join-Path $root 'send.ps1'
+$firstLine = '这里是 Bbro 的硅基形态，托管模式已启动。碳基个体当前不在服务区，消息我会完整转达。'
+
+# 自己发过的话（用来区分“我发的”和“本人在手机上发的”）
+$sentSet = @{}
+function Load-Sent {
+    $f = Join-Path $root '已发.txt'
+    if (Test-Path $f) {
+        foreach ($line in (Get-Content $f -Encoding UTF8)) {
+            $k = ($line -replace '\s', '')
+            if ($k) { $sentSet[$k] = $true }
+        }
+    }
+}
+Load-Sent
+$triggers = 0
+if ($Seconds -le 0) { $deadline = [DateTime]::MaxValue } else { $deadline = (Get-Date).AddSeconds($Seconds) }
+[App]::KeepAwake()
+# 后台运行时没有窗口，把输出记到日志里
+try {
+    $logFile = Join-Path $root '日志.txt'
+    if ((Test-Path $logFile) -and ((Get-Item $logFile).Length -gt 2MB)) { Remove-Item $logFile -Force }
+    Start-Transcript -Path $logFile -Append | Out-Null
+} catch { }
+
+Write-Host "启动：红点触发 / 门控 ${GateSeconds}s / 空闲 ${IdleSeconds}s / 单会话上限 $MaxReplies"
+
+while ((Get-Date) -lt $deadline) {
+    Load-Sent
+    $r = Get-Rect
+
+    if ($pending) {
+        $age = ((Get-Date) - $pending.Time).TotalSeconds
+        $idle = [App]::Idle()
+        $inWin = ((Get-Date).ToString('HH:mm') -ge $StartTime) -and ((Get-Date).ToString('HH:mm') -lt $EndTime)
+        $cnt = 0
+        if ($pending.Title -and $counts.ContainsKey($pending.Title)) { $cnt = [int]$counts[$pending.Title] }
+
+        if ($age -gt $StaleSeconds) {
+            Write-Host "作废（超时）: $($pending.Text)"
+            $pending = $null
+        } elseif ($cnt -ge $MaxReplies) {
+            Write-Host "[封顶] 本场已回 $cnt 条，不再接：$($pending.Title)"
+            $pending = $null
+        } elseif ($age -ge $(if ($cnt -eq 0) { $GateSeconds } else { 10 }) -and $idle -ge 0 -and $inWin) {
+            Write-Host "[触发] 回「$($pending.Text)」（等 $([int]$age)s / 空闲 ${idle}s / 本场第 $($cnt+1) 条）"
+            $nowTitle = Get-Title (Get-Rect)
+            if (-not $nowTitle -or -not $pending.Title -or $nowTitle -ne $pending.Title) {
+                Write-Host "[中止] 会话对不上（读消息时: $($pending.Title) / 现在: $nowTitle），不发"
+                $pending = $null
+                continue
+            }
+            $msg = $pending.Text
+            $key = $pending.Title
+            $pending = $null
+            $isTakeover = ($cnt -eq 0)
+            $isLast = ($cnt + 1) -ge $MaxReplies
+            if ($key) { $counts[$key] = $cnt + 1 }
+            if ($NoSend) {
+                if ($isTakeover) { Write-Host "[演练] 本该先发固定首句" }
+                else { Write-Host "[演练] 本该回复：$msg（$nowTitle）" }
+            } elseif ($isTakeover) {
+                Write-Host "[接管] 先发固定首句"
+                try { & $sendScript -Text $firstLine } catch { Write-Host "失败: $($_.Exception.Message)" }
+            } else {
+                if ($isLast) { Write-Host "[收尾] 本场最后一条，会道别" }
+                try { & $autoScript -Message $msg -Farewell:$isLast } catch { Write-Host "失败: $($_.Exception.Message)" }
+            }
+            Start-Sleep -Seconds 2
+            continue
+        }
+    }
+
+    if (-not $pending) {
+        # 系统空闲计数会被无关程序重置，改用“光标/前台窗口有没有动”判断
+        $ck = [App]::CursorKey()
+        $fk = [App]::Fore().ToString()
+        if ($ck -ne $script:lastCursor -or $fk -ne $script:lastFore) {
+            $script:lastCursor = $ck
+            $script:lastFore = $fk
+            $script:lastActivity = Get-Date
+        }
+        $idleNow = [int]((Get-Date) - $script:lastActivity).TotalSeconds
+        if ($AssumeIdle -gt 0 -and $idleNow -lt $AssumeIdle) { $idleNow = $AssumeIdle }
+
+        if ($idleNow -lt $ActionIdleSeconds) {
+            $left = $ActionIdleSeconds - $idleNow
+            Write-Host ("`r[待机] 空闲 {0}s / 需 {1}s，还差 {2}s   " -f $idleNow, $ActionIdleSeconds, $left) -NoNewline
+            $script:waiting = $true
+            Start-Sleep -Milliseconds 1000
+            continue
+        }
+        if ($script:waiting) { Write-Host ""; $script:waiting = $false }
+
+        $w0 = $r.Right - $r.Left; $h0 = $r.Bottom - $r.Top
+        $visible = [App]::PointOn($h, ($r.Left + [int]($w0*0.16)), ($r.Top + [int]($h0*0.40)))
+        if (-not $visible) {
+            if (-not $script:warned) {
+                Write-Host "[等待] 微信被遮挡，先露出来才能看消息"
+                $script:warned = $true
+            }
+            Start-Sleep -Milliseconds 1500
+            continue
+        }
+        $script:warned = $false
+
+        $target = $null
+        $red = Count-Red $r
+
+        $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 120
+        if ($red -gt 20 -and $redDue) {
+            $script:lastRedCheck = Get-Date
+            # 有红点：点输入框看看是不是本会话；不是就去列表里找红点那一行
+            $cur0 = [App]::SaveCursor()
+            [void](Safe-Click $r 0.69 0.92 '输入框')
+            Start-Sleep -Milliseconds 600
+            [App]::RestoreCursor($cur0[0], $cur0[1])
+            $red2 = Count-Red $r
+
+            if ($red2 -lt 20) {
+                Write-Host "[红点] 消失 → 未读就在当前会话"
+                $target = $r
+            } elseif (((Get-Date) - $lastOpenTry).TotalSeconds -gt 20) {
+                $lastOpenTry = Get-Date
+                $triggers++
+                $cur1 = [App]::SaveCursor()
+                for ($try = 1; $try -le 2; $try++) {
+                    if ([App]::UserActive()) { Write-Host "[让路] 你在操作，暂停双击"; break }
+                    [App]::DblClick(($r.Left + [int]($w0*0.045)), ($r.Top + [int]($h0*0.119)))
+                    Start-Sleep -Milliseconds 3000
+                    $rowY = Find-RedRow $r
+                    if (-not $rowY) {
+                        [void][App]::SetCursorPos(($r.Left + [int]($w0*0.16)), ($r.Top + [int]($h0*0.40)))
+                        Start-Sleep -Milliseconds 150
+                        for ($k = 0; $k -lt 6; $k++) {
+                            [App]::Wheel(800)
+                            Start-Sleep -Milliseconds 400
+                            $rowY = Find-RedRow $r
+                            if ($rowY) { break }
+                        }
+                    }
+                    if ($rowY) {
+                        [App]::Click(($r.Left + [int]($w0*0.16)), $rowY)
+                        Write-Host "[双击] 第 $try 次：找到红点行 y=$rowY"
+                    } else {
+                        [App]::Click(($r.Left + [int]($w0*0.045) + 56), ($r.Top + [int]($h0*0.119) + 30))
+                        Write-Host "[双击] 第 $try 次：滚了也没找到红点，退回点首行"
+                    }
+                    Start-Sleep -Milliseconds 900
+                    if ((Count-Red $r) -lt 20) { Write-Host "[双击] 第 $try 次清掉了红点"; break }
+                }
+                [App]::RestoreCursor($cur1[0], $cur1[1])
+                $target = Get-Rect
+            }
+        }
+
+        # 没有红点也看当前会话：对方最后一条我还没回，就该回
+        if (-not $target) { $target = $r }
+
+        if ($target) {
+            $last = Read-Last $target
+            $title = Get-Title $target
+
+            # 绿色气泡是我这边发的；如果内容不是我生成的，那就是本人在手机上回了
+            if ($last -and $last.Self) {
+                $norm = ($last.Text -replace '\s', '')
+                if ($norm -and -not $sentSet.ContainsKey($norm)) {
+                    Write-Host "[你在回] 检测到本人发言「$($last.Text)」，重新计时"
+                    $script:lastActivity = Get-Date
+                    $pending = $null
+                    $lastSeen = $last.Text
+                    Start-Sleep -Milliseconds 1000
+                    continue
+                }
+            }
+
+            if (-not $last -or $last.Self) {
+                if ($last) { Write-Host "[跳过] 最后一条是自己: $($last.Text)" }
+                else { Write-Host "[跳过] 没读到消息" }
+            } elseif ($last.Text -eq $lastSeen) {
+                Write-Host "[跳过] 同一条已处理过"
+            } elseif ($title -and ($blacklist | Where-Object { $title -like "*$_*" })) {
+                Write-Host "[过滤] 黑名单会话：$title"
+                $lastSeen = $last.Text
+            } elseif ($last.Text -match $adWords) {
+                Write-Host "[过滤] 像广告：$($last.Text)"
+                $lastSeen = $last.Text
+            } elseif (-not (Test-ShouldReply $title $last.Text)) {
+                Write-Host "[群聊] 没 @Bbro，不回：$($last.Text)（$title）"
+                $lastSeen = $last.Text
+            } else {
+                $lastSeen = $last.Text
+                $away = if ($AssumeIdle -gt 0) { $GateSeconds } else { [Math]::Min([int]$idleNow, $GateSeconds) }
+                $pending = [pscustomobject]@{ Text = $last.Text; Time = (Get-Date).AddSeconds(-$away); Title = $title }
+                Write-Host "[收到] $($last.Text)（$title）"
+            }
+        }
+    }
+    Start-Sleep -Milliseconds 1500
+}
+
+Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+Write-Host "结束：触发 $triggers 次"
