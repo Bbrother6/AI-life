@@ -9,7 +9,8 @@
     [switch]$Test,
     [switch]$NoSend,
     [int]$Seconds = 0,              # 0 = 一直跑
-    [int]$AssumeIdle = 0            # 测试用：假装已经空闲这么久
+    [int]$AssumeIdle = 0,           # 测试用：假装已经空闲这么久
+    [int]$AwayMinutes = 20          # 离开多久回来就出报告
 )
 
 # 微信 AI 分身主循环
@@ -324,6 +325,114 @@ function Read-Last($r) {
     return $last
 }
 
+function New-Report {
+    $repFile = Join-Path $root '代回记录.txt'
+    $grpFile = Join-Path $root '群消息记录.txt'
+    $outTxt = Join-Path $root '早报.txt'
+    $outHtml = Join-Path $root '早报.html'
+
+    $reps = @()
+    if (Test-Path $repFile) { $reps = @(Get-Content $repFile -Encoding UTF8 | Where-Object { $_.Trim() -ne '' }) }
+    $grps = @()
+    if (Test-Path $grpFile) { $grps = @(Get-Content $grpFile -Encoding UTF8 | Where-Object { $_.Trim() -ne '' }) }
+
+    # 什么都没发生就不打扰
+    if ($reps.Count -eq 0 -and $grps.Count -eq 0) { return $false }
+
+    $sb = New-Object System.Text.StringBuilder
+    if ($reps.Count -gt 0) {
+        [void]$sb.AppendLine('=== 我代你回的 ===')
+        [void]$sb.AppendLine('')
+        $byChat = @{}
+        foreach ($l in $reps) {
+            $q = $l -split '\|'
+            if ($q.Count -lt 4) { continue }
+            $k = if ($q[1]) { $q[1] } else { '(未知会话)' }
+            if (-not $byChat.ContainsKey($k)) { $byChat[$k] = @() }
+            $byChat[$k] += [pscustomobject]@{ 时间 = $q[0]; 对方 = $q[2]; 回复 = $q[3] }
+        }
+        foreach ($k in $byChat.Keys) {
+            [void]$sb.AppendLine("【$k】")
+            foreach ($m in $byChat[$k]) {
+                [void]$sb.AppendLine("  $($m.时间)  对方：$($m.对方)")
+                [void]$sb.AppendLine("              我回：$($m.回复)")
+            }
+            [void]$sb.AppendLine('')
+        }
+    } else {
+        [void]$sb.AppendLine('这次没有任何人私聊你、群里也没人 @你，我一句话都没回。')
+        [void]$sb.AppendLine('')
+    }
+
+    if ($grps.Count -gt 0) {
+        [void]$sb.AppendLine('=== 群里有动静（我没回）===')
+        [void]$sb.AppendLine('')
+        $byGroup = @{}
+        foreach ($l in $grps) {
+            $q = $l -split '\|'
+            if ($q.Count -lt 3) { continue }
+            $k = $q[1]
+            if (-not $byGroup.ContainsKey($k)) { $byGroup[$k] = @() }
+            $byGroup[$k] += [pscustomobject]@{ 时间 = $q[0]; 内容 = $q[2] }
+        }
+        foreach ($k in ($byGroup.Keys | Sort-Object { -$byGroup[$_].Count })) {
+            $f = $byGroup[$k][0].时间
+            $l2 = $byGroup[$k][-1].时间
+            [void]$sb.AppendLine("【$k】$($byGroup[$k].Count) 条　$f ~ $l2")
+        }
+        [void]$sb.AppendLine('')
+    }
+
+    $head = if ($reps.Count -gt 0) { 'AI 分身 · 代回记录' } else { 'AI 分身 · 群消息汇总' }
+    $summary = "生成于 $((Get-Date).ToString('yyyy-MM-dd HH:mm'))　代回 $($reps.Count) 条　群消息 $($grps.Count) 条"
+    [System.IO.File]::WriteAllText($outTxt, ($head + "`r`n" + $summary + "`r`n`r`n" + $sb.ToString()), (New-Object System.Text.UTF8Encoding($true)))
+
+    # 网页版
+    $body = New-Object System.Text.StringBuilder
+    if ($reps.Count -gt 0) {
+        foreach ($k in $byChat.Keys) {
+            [void]$body.AppendLine("<div class='chat'><h2>$k</h2>")
+            foreach ($m in $byChat[$k]) {
+                [void]$body.AppendLine("<div class='row'><div class='t'>$($m.时间)</div><div class='m'><div class='in'>$($m.对方)</div><div class='out'>$($m.回复)</div></div></div>")
+            }
+            [void]$body.AppendLine('</div>')
+        }
+    }
+    if ($grps.Count -gt 0) {
+        foreach ($k in ($byGroup.Keys | Sort-Object { -$byGroup[$_].Count })) {
+            $f = $byGroup[$k][0].时间
+            $l2 = $byGroup[$k][-1].时间
+            [void]$body.AppendLine("<div class='chat grp'><h2>$k <span class='cnt'>$($byGroup[$k].Count) 条</span></h2><div class='span'>$f ~ $l2</div></div>")
+        }
+    }
+    $page = @"
+<!doctype html><meta charset='utf-8'>
+<title>$head</title>
+<style>
+body{margin:0;padding:28px 32px;background:#f6f7f9;font:15px/1.7 "Microsoft YaHei UI",system-ui;color:#222}
+h1{font-size:20px;margin:0 0 4px}
+.sub{color:#888;font-size:13px;margin-bottom:22px}
+.chat{background:#fff;border-radius:12px;padding:16px 20px;margin-bottom:16px;box-shadow:0 1px 3px rgba(0,0,0,.06)}
+.chat h2{font-size:15px;margin:0 0 10px;color:#07c160}
+.chat.grp h2{color:#666}
+.cnt{color:#aaa;font-weight:400;font-size:13px}`r`n.span{color:#999;font-size:13px}
+.row{display:flex;gap:14px;padding:7px 0;border-top:1px solid #f0f1f3}
+.row:first-of-type{border-top:0}
+.t{color:#999;font-size:13px;width:82px;flex:none;padding-top:2px}
+.in{color:#333}
+.out{color:#07a352;margin-top:2px}
+.out:before{content:"我回：";color:#bbb}
+</style>
+<h1>$head</h1>
+<div class='sub'>$summary</div>
+$($body.ToString())
+"@
+    [System.IO.File]::WriteAllText($outHtml, $page, (New-Object System.Text.UTF8Encoding($true)))
+
+    Remove-Item $repFile, $grpFile -Force -ErrorAction SilentlyContinue
+    return $true
+}
+
 function Test-ShouldReply($title, $text) {
     $t2 = ($title -replace '\s', '')
     $isGroup = ($t2 -match '[（(]\d+[)）]')
@@ -378,6 +487,22 @@ try {
 Write-Host "启动：红点触发 / 门控 ${GateSeconds}s / 空闲 ${IdleSeconds}s / 单会话上限 $MaxReplies"
 
 while ((Get-Date) -lt $deadline) {
+    # 你离开一会儿又回来（动鼠标键盘）时，如果有可报的内容就出报告
+    $k1 = [App]::CursorKey(); $k2 = [App]::Fore().ToString()
+    if ($k1 -ne $script:lastCursor -or $k2 -ne $script:lastFore) {
+        $gapMin = [int](((Get-Date) - $script:lastActivity).TotalMinutes)
+        $script:lastCursor = $k1
+        $script:lastFore = $k2
+        $script:lastActivity = Get-Date
+        if ($gapMin -ge $AwayMinutes) {
+            Write-Host "[回来] 离开了 $gapMin 分钟，看看有没有要报的"
+            if (New-Report) {
+                Write-Host "[早报] 已生成，弹窗给你看"
+                try { Start-Process (Join-Path $root '早报.html') } catch { }
+            }
+        }
+    }
+
     # 非工作时段（00:00–07:00）什么都不做：不读屏、不动鼠标、不回消息
     $nowHM = (Get-Date).ToString('HH:mm')
     $inWindow = ($nowHM -ge $StartTime) -and ($nowHM -lt $EndTime)
@@ -392,6 +517,7 @@ while ((Get-Date) -lt $deadline) {
     $script:nightLogged = $false
 
     Load-Sent
+
     $r = Get-Rect
 
     if ($pending) {
@@ -431,7 +557,7 @@ while ((Get-Date) -lt $deadline) {
                 try { & $sendScript -Text $firstLine } catch { Write-Host "失败: $($_.Exception.Message)" }
             } else {
                 if ($isLast) { Write-Host "[收尾] 本场最后一条，会道别" }
-                try { & $autoScript -Message $msg -Farewell:$isLast } catch { Write-Host "失败: $($_.Exception.Message)" }
+                try { & $autoScript -Message $msg -Title $nowTitle -Farewell:$isLast } catch { Write-Host "失败: $($_.Exception.Message)" }
             }
             Start-Sleep -Seconds 2
             continue
@@ -573,6 +699,7 @@ while ((Get-Date) -lt $deadline) {
                 $lastSeen = $last.Text
             } elseif (-not (Test-ShouldReply $title $last.Text)) {
                 Write-Host "[群聊] 没 @$nick，不回：$($last.Text)（$title）"
+                Add-Content -Path (Join-Path $root '群消息记录.txt') -Value ((Get-Date -Format 'MM-dd HH:mm') + '|' + $title + '|' + $last.Text) -Encoding UTF8
                 $lastSeen = $last.Text
             } else {
                 $lastSeen = $last.Text

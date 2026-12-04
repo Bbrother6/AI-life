@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)][string]$Message,
     [string]$Context = '',
+    [string]$Title = '',
     [switch]$Farewell
 )
 
@@ -36,6 +37,7 @@ if ($text -eq '') { Write-Host "判断为不该回，跳过"; exit 0 }
 # 收尾告别：只发文字，不配表情包
 if ($Farewell) {
     Write-Host "决定（收尾）: text='$text'"
+    Add-Content -Path (Join-Path $root '代回记录.txt') -Value ((Get-Date -Format 'MM-dd HH:mm') + '|' + $Title + '|' + $Message + '|' + $text) -Encoding UTF8
     & $sendScript -Text $text
     exit 0
 }
@@ -73,6 +75,7 @@ if (([int]$state.sinceSticker -ge [int]$state.threshold) -and ($state.pendingMoo
     Write-Host ("决定: text='{0}' 不配表情（{1}/{2}，候选={3}）" -f $text, $state.sinceSticker, $state.threshold, $(if ($state.pendingMood) { $state.pendingMood } else { '无' }))
 }
 
+Add-Content -Path (Join-Path $root '代回记录.txt') -Value ((Get-Date -Format 'MM-dd HH:mm') + '|' + $Title + '|' + $Message + '|' + $text) -Encoding UTF8
 $state | ConvertTo-Json -Compress | Set-Content -Path $stateFile -Encoding UTF8
 
 $sendParams = @{ Text = $text }
