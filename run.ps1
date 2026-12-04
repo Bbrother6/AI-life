@@ -494,7 +494,10 @@ while ((Get-Date) -lt $deadline) {
         $script:lastCursor = $k1
         $script:lastFore = $k2
         $script:lastActivity = Get-Date
-        if ($gapMin -ge $AwayMinutes) {
+        # 只要代回过消息，回来就必须报；只有群消息时才看离开时长
+        $repPath = Join-Path $root '代回记录.txt'
+        $hasReplies = ((Test-Path $repPath) -and ((Get-Item $repPath).Length -gt 0))
+        if ($hasReplies -or ($gapMin -ge $AwayMinutes)) {
             Write-Host "[回来] 离开了 $gapMin 分钟，看看有没有要报的"
             if (New-Report) {
                 Write-Host "[早报] 已生成，弹窗给你看"
@@ -673,6 +676,11 @@ while ((Get-Date) -lt $deadline) {
             $last = Read-Last $target
             $title = Get-Title $target
 
+
+            # 只要打开的是群，就记下“这个群有消息”——红点被我点掉后，你手机上就看不到了
+            if ($title -and (Test-IsGroup $title) -and $last -and $last.Text -ne $lastSeen) {
+                Add-Content -Path (Join-Path $root '群消息记录.txt') -Value ((Get-Date -Format 'MM-dd HH:mm') + '|' + $title + '|' + $last.Text) -Encoding UTF8
+            }
             # 绿色气泡是我这边发的；如果内容不是我生成的，那就是本人在手机上回了
             if ($last -and $last.Self) {
                 $norm = ($last.Text -replace '\s', '')
@@ -699,7 +707,6 @@ while ((Get-Date) -lt $deadline) {
                 $lastSeen = $last.Text
             } elseif (-not (Test-ShouldReply $title $last.Text)) {
                 Write-Host "[群聊] 没 @$nick，不回：$($last.Text)（$title）"
-                Add-Content -Path (Join-Path $root '群消息记录.txt') -Value ((Get-Date -Format 'MM-dd HH:mm') + '|' + $title + '|' + $last.Text) -Encoding UTF8
                 $lastSeen = $last.Text
             } else {
                 $lastSeen = $last.Text
