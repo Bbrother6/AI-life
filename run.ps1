@@ -16,7 +16,7 @@
 #   1) 看左侧聊天图标上的红点
 #   2) 有红点 → 点输入框；红点没了说明就是当前会话
 #   3) 没没 → 双击图标 → 滚到顶 → 在列表里找红点那一行 → 点开（找不到点首行，最多两次）
-#   4) 读标题判断私聊/群聊，群聊必须 @Bbro
+#   4) 读标题判断私聊/群聊，群聊必须 @主人昵称
 #   5) 读最后一条 → 黑名单/广告过滤 → 进队列
 #   6) 门控到期 → 核对标题 → 生成 → 发送（到上限前一句道别）
 
@@ -328,7 +328,8 @@ function Test-ShouldReply($title, $text) {
     $t2 = ($title -replace '\s', '')
     $isGroup = ($t2 -match '[（(]\d+[)）]')
     if (-not $isGroup) { return $true }
-    return ($text -match '@\s*Bbro')
+    $m = [regex]::Escape($mention -replace '@','')
+    return ($text -match "@\s*$m")
 }
 
 $blackFile = Join-Path $root '黑名单.txt'
@@ -347,7 +348,10 @@ $script:lastFore = [App]::Fore().ToString()
 $lastOpenTry = (Get-Date).AddMinutes(-10)
 $counts = @{}
 $sendScript = Join-Path $root 'send.ps1'
-$firstLine = '这里是 Bbro 的硅基形态，托管模式已启动。碳基个体当前不在服务区，消息我会完整转达。'
+$cfgLocal = Get-Content (Join-Path $root 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$nick = if ($cfgLocal.'主人昵称') { $cfgLocal.'主人昵称' } else { '本人' }
+$mention = if ($cfgLocal.'群聊触发词') { $cfgLocal.'群聊触发词' } else { "@$nick" }
+$firstLine = "这里是 $nick 的硅基形态，托管模式已启动。碳基个体当前不在服务区，消息我会完整转达。"
 
 # 自己发过的话（用来区分“我发的”和“本人在手机上发的”）
 $sentSet = @{}
@@ -568,7 +572,7 @@ while ((Get-Date) -lt $deadline) {
                 Write-Host "[过滤] 像广告：$($last.Text)"
                 $lastSeen = $last.Text
             } elseif (-not (Test-ShouldReply $title $last.Text)) {
-                Write-Host "[群聊] 没 @Bbro，不回：$($last.Text)（$title）"
+                Write-Host "[群聊] 没 @$nick，不回：$($last.Text)（$title）"
                 $lastSeen = $last.Text
             } else {
                 $lastSeen = $last.Text

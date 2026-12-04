@@ -6,5 +6,7 @@
     "temperature": 0.8,
     "max_tokens": 40,
     "timeout_sec": 20,
-    "thinking": "disabled"
+    "thinking": "disabled",
+    "主人昵称": "你的昵称",
+    "群聊触发词": "@你的昵称"
 }

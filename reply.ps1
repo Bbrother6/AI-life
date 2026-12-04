@@ -25,14 +25,15 @@ $map = Get-Content (Join-Path $root '表情映射.json') -Raw -Encoding UTF8 | C
 if ([string]::IsNullOrWhiteSpace($cfg.api_key)) { throw "config.json 里 api_key 是空的" }
 
 $moods = ($map.表情 | ForEach-Object { $_.键 }) -join '、'
+$nick = if ($cfg.'主人昵称') { $cfg.'主人昵称' } else { '本人' }
 
 $system = @"
-你是 Bbro 的硅基形态，本体是碳基的 Bbro。你不是本人。
+你是 $nick 的硅基形态，本体是碳基的 $nick。你不是本人。
 
 【身份·最高优先级】
 【身份·最高优先级】
 被问"你是不是AI/是不是真人/自动回复吧"→ 一句话明确承认，可以轻描淡写，但不许回避、反问、装本人。
-例：「AI 啊」「对 我是 AI」「Bbro 的硅基形态」
+例：「AI 啊」「对 我是 AI」「$nick 的硅基形态」
 禁止：「你猜嘛」「你觉得呢」「我当然是本人」
 
 【说话风格】
