@@ -111,7 +111,7 @@ public class App {
         EnumWindows((h, l) => {
             if (!IsWindowVisible(h)) return true;
             RECT r; GetWindowRect(h, out r);
-            if (r.Right - r.Left < 600) return true;
+            if (!IsIconic(h) && (r.Right - r.Left < 600)) return true;
             var c = new StringBuilder(256); GetClassName(h, c, 256);
             if (c.ToString().IndexOf("Qt51514") < 0) return true;
             found = h; return false;
@@ -237,6 +237,16 @@ function Count-Red($r) {
 }
 
 function Get-Title($r) {
+    # 窗口刚恢复时可能还没画完，读不到就再试
+    for ($i = 0; $i -lt 3; $i++) {
+        $v = Get-TitleOnce $r
+        if ($v) { return $v }
+        Start-Sleep -Milliseconds 400
+    }
+    return ""
+}
+
+function Get-TitleOnce($r) {
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
     $x = $r.Left + [int]($w*0.32); $y = $r.Top + [int]($ht*0.040)
     $cw = [int]($w*0.46); $ch = [int]($ht*0.040)
@@ -301,7 +311,7 @@ function Read-Last($r) {
         if ($bare -match '^(星期|周)[一二三四五六日天]$') { continue }
         if ($t -match '年|月|日|昨天|星期|今天') { continue }
         if ($t -match '撤回了一条消息|拍了拍|加入了群聊|退出了群聊|修改群名|邀请') { continue }
-        if ($t -match '直播|关注|推荐|订阅') { continue }
+        if ($t -match '直播|关注|推荐|订阅|展开全部|查看更多|收起|加载中') { continue }
         $right = [int]$bb.X + [int]$bb.Width
         # 自己发的是绿气泡，别人是白/灰气泡——取文字左侧的气泡底色判断
         $px = [int]($x + $bb.X) - 6
@@ -461,8 +471,8 @@ while ((Get-Date) -lt $deadline) {
         $script:quietLogged = $false
 
         # 有红点：把窗口恢复出来干活，干完再缩回去
-        # 平时最小化：检查前恢复出来，读完再缩回去
-        Start-Sleep -Milliseconds 400
+        [App]::Restore($h)
+        Start-Sleep -Milliseconds 1200
         $r = Get-Rect
         $w0 = $r.Right - $r.Left; $h0 = $r.Bottom - $r.Top
         $visible = [App]::PointOn($h, ($r.Left + [int]($w0*0.16)), ($r.Top + [int]($h0*0.40)))
