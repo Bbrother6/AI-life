@@ -53,6 +53,48 @@ public class App {
     [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO li);
     [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);
     [DllImport("kernel32.dll")] public static extern uint GetTickCount();
+    [DllImport("shell32.dll")] public static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    public static void Restore(IntPtr h) { if (IsIconic(h)) ShowWindow(h, 9); }
+    public static void Minimize(IntPtr h) { ShowWindow(h, 6); }
+    [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string n);
+    // 扫任务栏，看微信图标的底色是否变红。返回偏红像素数；-1 表示没找到图标
+    public static int TaskbarPink() {
+        IntPtr tb = FindWindow("Shell_TrayWnd", null);
+        if (tb == IntPtr.Zero) return -1;
+        RECT r; GetWindowRect(tb, out r);
+        int w = r.Right - r.Left, ht = r.Bottom - r.Top;
+        using (Bitmap b = new Bitmap(w, ht)) {
+            using (Graphics g = Graphics.FromImage(b)) g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(w, ht));
+            int minX = w, maxX = -1, minY = ht, maxY = -1;
+            for (int x = 0; x < w; x += 2)
+                for (int y = 0; y < ht; y += 2) {
+                    Color c = b.GetPixel(x, y);
+                    if (Math.Abs(c.R - 7) < 30 && Math.Abs(c.G - 193) < 30 && Math.Abs(c.B - 96) < 30) {
+                        if (x < minX) minX = x; if (x > maxX) maxX = x;
+                        if (y < minY) minY = y; if (y > maxY) maxY = y;
+                    }
+                }
+            if (maxX < 0) return -1;
+            int cx = (minX + maxX) / 2, cy = (minY + maxY) / 2, rad = 22, pink = 0;
+            for (int x = Math.Max(0, cx - rad); x <= Math.Min(w - 1, cx + rad); x++)
+                for (int y = Math.Max(0, cy - rad); y <= Math.Min(ht - 1, cy + rad); y++) {
+                    Color c = b.GetPixel(x, y);
+                    bool isGreen = Math.Abs(c.R - 7) < 40 && Math.Abs(c.G - 193) < 40;
+                    bool isWhite = c.R > 200 && c.G > 200 && c.B > 200;
+                    if (!isGreen && !isWhite && c.R > 170 && (c.R - c.G) > 25 && (c.R - c.B) > 25) pink++;
+                }
+            return pink;
+        }
+    }    public static int Quns() { int s; SHQueryUserNotificationState(out s); return s; }
+    public static bool ForeFullscreen() {
+        IntPtr h = GetForegroundWindow();
+        if (h == IntPtr.Zero) return false;
+        RECT r; GetWindowRect(h, out r);
+        return (r.Left <= 0 && r.Top <= 0 && r.Right >= GetSystemMetrics(0) && r.Bottom >= GetSystemMetrics(1));
+    }
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT p);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr h, uint a);
     public static bool PointOn(IntPtr h, int x, int y) {
@@ -322,6 +364,19 @@ try {
 Write-Host "启动：红点触发 / 门控 ${GateSeconds}s / 空闲 ${IdleSeconds}s / 单会话上限 $MaxReplies"
 
 while ((Get-Date) -lt $deadline) {
+    # 非工作时段（00:00–07:00）什么都不做：不读屏、不动鼠标、不回消息
+    $nowHM = (Get-Date).ToString('HH:mm')
+    $inWindow = ($nowHM -ge $StartTime) -and ($nowHM -lt $EndTime)
+    if (-not $inWindow) {
+        if (-not $script:nightLogged) {
+            Write-Host "[休息] 当前 $nowHM，不在 $StartTime-$EndTime 时段，全部停手"
+            $script:nightLogged = $true
+        }
+        Start-Sleep -Seconds 30
+        continue
+    }
+    $script:nightLogged = $false
+
     Load-Sent
     $r = Get-Rect
 
@@ -349,6 +404,8 @@ while ((Get-Date) -lt $deadline) {
             $msg = $pending.Text
             $key = $pending.Title
             $pending = $null
+            [App]::Restore($h)
+            Start-Sleep -Milliseconds 300
             $isTakeover = ($cnt -eq 0)
             $isLast = ($cnt + 1) -ge $MaxReplies
             if ($key) { $counts[$key] = $cnt + 1 }
@@ -369,13 +426,19 @@ while ((Get-Date) -lt $deadline) {
 
     if (-not $pending) {
         # 系统空闲计数会被无关程序重置，改用“光标/前台窗口有没有动”判断
+        # 全屏看视频/直播/演示时人可能在电脑前，不能当成离开
+        $watching = (([App]::Quns()) -in 1, 2, 3) -or [App]::ForeFullscreen()
         $ck = [App]::CursorKey()
         $fk = [App]::Fore().ToString()
-        if ($ck -ne $script:lastCursor -or $fk -ne $script:lastFore) {
+        if ($ck -ne $script:lastCursor -or $fk -ne $script:lastFore -or $watching) {
             $script:lastCursor = $ck
             $script:lastFore = $fk
             $script:lastActivity = Get-Date
         }
+        if ($watching -and -not $script:watchingLogged) {
+            Write-Host "[在看] 检测到全屏视频/直播，先不接管"
+            $script:watchingLogged = $true
+        } elseif (-not $watching) { $script:watchingLogged = $false }
         $idleNow = [int]((Get-Date) - $script:lastActivity).TotalSeconds
         if ($AssumeIdle -gt 0 -and $idleNow -lt $AssumeIdle) { $idleNow = $AssumeIdle }
 
@@ -388,6 +451,19 @@ while ((Get-Date) -lt $deadline) {
         }
         if ($script:waiting) { Write-Host ""; $script:waiting = $false }
 
+        # 先看任务栏的红点：没有未读就连窗口都不用恢复，保持最小化
+        $pink = [App]::TaskbarPink()
+        if ($pink -ge 0 -and $pink -lt 50) {
+            if (-not $script:quietLogged) { Write-Host "[安静] 任务栏没有红点，保持最小化"; $script:quietLogged = $true }
+            Start-Sleep -Milliseconds 1500
+            continue
+        }
+        $script:quietLogged = $false
+
+        # 有红点：把窗口恢复出来干活，干完再缩回去
+        # 平时最小化：检查前恢复出来，读完再缩回去
+        Start-Sleep -Milliseconds 400
+        $r = Get-Rect
         $w0 = $r.Right - $r.Left; $h0 = $r.Bottom - $r.Top
         $visible = [App]::PointOn($h, ($r.Left + [int]($w0*0.16)), ($r.Top + [int]($h0*0.40)))
         if (-not $visible) {
@@ -492,6 +568,7 @@ while ((Get-Date) -lt $deadline) {
             }
         }
     }
+    [App]::Minimize($h)
     Start-Sleep -Milliseconds 1500
 }
 
