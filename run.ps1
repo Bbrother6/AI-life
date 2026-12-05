@@ -433,11 +433,16 @@ $($body.ToString())
     return $true
 }
 
+function Test-IsGroup($title) {
+    $t2 = ($title -replace '\s', '')
+    return ($t2 -match '[（(]\d+[)）]')
+}
+
 function Test-ShouldReply($title, $text) {
     $t2 = ($title -replace '\s', '')
     $isGroup = ($t2 -match '[（(]\d+[)）]')
     if (-not $isGroup) { return $true }
-    $m = [regex]::Escape($mention -replace '@','')
+    $m = [regex]::Escape(($mention -replace '@', ''))
     return ($text -match "@\s*$m")
 }
 
@@ -511,10 +516,11 @@ while ((Get-Date) -lt $deadline) {
     $inWindow = ($nowHM -ge $StartTime) -and ($nowHM -lt $EndTime)
     if (-not $inWindow) {
         if (-not $script:nightLogged) {
-            Write-Host "[休息] 当前 $nowHM，不在 $StartTime-$EndTime 时段，全部停手"
+            Write-Host "[休息] 不在 $StartTime-$EndTime 时段，全部停手（屏幕上有实时时间）"
             $script:nightLogged = $true
         }
-        Start-Sleep -Seconds 30
+        [Console]::Write(("`r[休息] 现在 {0:HH:mm:ss}　{1}-{2} 之外　" -f (Get-Date), $StartTime, $EndTime))
+        Start-Sleep -Milliseconds 1000
         continue
     }
     $script:nightLogged = $false
@@ -587,7 +593,7 @@ while ((Get-Date) -lt $deadline) {
 
         if ($idleNow -lt $ActionIdleSeconds) {
             $left = $ActionIdleSeconds - $idleNow
-            Write-Host ("`r[待机] 空闲 {0}s / 需 {1}s，还差 {2}s   " -f $idleNow, $ActionIdleSeconds, $left) -NoNewline
+            [Console]::Write(("`r{0:HH:mm:ss} [待机] 空闲 {1}s / 需 {2}s，还差 {3}s　" -f (Get-Date), $idleNow, $ActionIdleSeconds, $left))
             $script:waiting = $true
             Start-Sleep -Milliseconds 1000
             continue
@@ -622,7 +628,7 @@ while ((Get-Date) -lt $deadline) {
         $target = $null
         $red = Count-Red $r
 
-        $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 120
+$redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
         if ($red -gt 20 -and $redDue) {
             $script:lastRedCheck = Get-Date
             # 有红点：点输入框看看是不是本会话；不是就去列表里找红点那一行
@@ -716,7 +722,17 @@ while ((Get-Date) -lt $deadline) {
             }
         }
     }
-    [App]::Minimize($h)
+    # 只有红点彻底清干净、并且连续 10 秒没有新红点，才缩回最小化
+    $pinkNow = [App]::TaskbarPink()
+    if ($pinkNow -ge 0 -and $pinkNow -lt 50) {
+        if (-not $script:quietSince) { $script:quietSince = Get-Date }
+        if (((Get-Date) - $script:quietSince).TotalSeconds -ge 10) {
+            [App]::Minimize($h)
+            $script:quietSince = $null
+        }
+    } else {
+        $script:quietSince = $null
+    }
     Start-Sleep -Milliseconds 1500
 }
 
