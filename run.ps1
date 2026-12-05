@@ -456,6 +456,7 @@ $adWords = '直播|推荐|元|优惠|限时|领取|点击|红包|活动|折扣|�
 $pending = $null
 $lastSeen = ''
 $script:lastActivity = Get-Date
+$script:lastMsgAt = Get-Date
 $script:lastRedCheck = (Get-Date).AddMinutes(-10)
 $script:lastCursor = [App]::CursorKey()
 $script:lastFore = [App]::Fore().ToString()
@@ -569,6 +570,7 @@ while ((Get-Date) -lt $deadline) {
                 try { & $autoScript -Message $msg -Title $nowTitle -Farewell:$isLast } catch { Write-Host "失败: $($_.Exception.Message)" }
             }
             Start-Sleep -Seconds 2
+            $script:lastMsgAt = Get-Date
             continue
         }
     }
@@ -718,20 +720,24 @@ $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
                 $lastSeen = $last.Text
                 $away = if ($AssumeIdle -gt 0) { $GateSeconds } else { [Math]::Min([int]$idleNow, $GateSeconds) }
                 $pending = [pscustomobject]@{ Text = $last.Text; Time = (Get-Date).AddSeconds(-$away); Title = $title }
+                $script:lastMsgAt = Get-Date
                 Write-Host "[收到] $($last.Text)（$title）"
             }
         }
     }
-    # 只有红点彻底清干净、并且连续 10 秒没有新红点，才缩回最小化
+    # 两处红点都清干净（左上角图标 + 会话列表），并且连续 5 分钟没新消息，才最小化
     $pinkNow = [App]::TaskbarPink()
-    if ($pinkNow -ge 0 -and $pinkNow -lt 50) {
-        if (-not $script:quietSince) { $script:quietSince = Get-Date }
-        if (((Get-Date) - $script:quietSince).TotalSeconds -ge 10) {
+    $rowNow = Find-RedRow $r
+    $allClear = ($pinkNow -ge 0) -and ($pinkNow -lt 50) -and (-not $rowNow)
+    $quietMin = ((Get-Date) - $script:lastMsgAt).TotalSeconds / 60
+    if ((-not $pending) -and $allClear -and ($quietMin -ge 5)) {
+        if (-not $script:minimized) {
             [App]::Minimize($h)
-            $script:quietSince = $null
+            $script:minimized = $true
+            Write-Host ("[缩回] 红点全清、已 {0:N1} 分钟没新消息，收进最小化" -f $quietMin)
         }
     } else {
-        $script:quietSince = $null
+        $script:minimized = $false
     }
     Start-Sleep -Milliseconds 1500
 }
