@@ -234,6 +234,7 @@ function Safe-Click($r, $fx, $fy, $label) {
 }
 function Count-Red($r) {
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    if ($w -lt 300 -or $ht -lt 300) { return 0 }
     return [App]::RedPixels(($r.Left + [int]($w*0.030)), ($r.Top + [int]($ht*0.105)), [int]($w*0.045), [int]($ht*0.045))
 }
 
@@ -274,6 +275,7 @@ function Get-TitleOnce($r) {
 
 function Find-RedRow($r) {
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    if ($w -lt 300 -or $ht -lt 300) { return $null }
     $x0 = $r.Left + [int]($w*0.02); $y0 = $r.Top + [int]($ht*0.06)
     $xw = [int]($w*0.28); $yh = [int]($ht*0.88)
     $bmp = New-Object System.Drawing.Bitmap($xw, $yh)
@@ -313,6 +315,8 @@ function Read-Last($r) {
         if ($t -match '年|月|日|昨天|星期|今天') { continue }
         if ($t -match '撤回了一条消息|拍了拍|加入了群聊|退出了群聊|修改群名|邀请') { continue }
         if ($t -match '直播|关注|推荐|订阅|展开全部|查看更多|收起|加载中') { continue }
+        # 去掉数字和标点后剩不下字的，基本都是时间戳，跳过
+        if (($t -replace '[\d\s:：\.．,，]+', '').Length -le 1) { continue }
         $right = [int]$bb.X + [int]$bb.Width
         # 自己发的是绿气泡，别人是白/灰气泡——取文字左侧的气泡底色判断
         $px = [int]($x + $bb.X) - 6
@@ -457,6 +461,7 @@ $pending = $null
 $lastSeen = ''
 $script:lastActivity = Get-Date
 $script:lastMsgAt = Get-Date
+$script:takenOver = $false
 $script:lastRedCheck = (Get-Date).AddMinutes(-10)
 $script:lastCursor = [App]::CursorKey()
 $script:lastFore = [App]::Fore().ToString()
@@ -565,6 +570,9 @@ while ((Get-Date) -lt $deadline) {
             } elseif ($isTakeover) {
                 Write-Host "[接管] 先发固定首句"
                 try { & $sendScript -Text $firstLine } catch { Write-Host "失败: $($_.Exception.Message)" }
+                # 紧接着再回一句对方刚才说的话
+                Start-Sleep -Seconds 2
+                try { & $autoScript -Message $msg -Title $nowTitle } catch { Write-Host "失败: $($_.Exception.Message)" }
             } else {
                 if ($isLast) { Write-Host "[收尾] 本场最后一条，会道别" }
                 try { & $autoScript -Message $msg -Title $nowTitle -Farewell:$isLast } catch { Write-Host "失败: $($_.Exception.Message)" }
@@ -593,7 +601,9 @@ while ((Get-Date) -lt $deadline) {
         $idleNow = [int]((Get-Date) - $script:lastActivity).TotalSeconds
         if ($AssumeIdle -gt 0 -and $idleNow -lt $AssumeIdle) { $idleNow = $AssumeIdle }
 
-        if ($idleNow -lt $ActionIdleSeconds) {
+        # 第一次需要等你离开；之后再也不用等，10 秒一轮直接巡检
+        $needIdle = if ($script:takenOver) { 0 } else { $ActionIdleSeconds }
+        if ($idleNow -lt $needIdle) {
             $left = $ActionIdleSeconds - $idleNow
             [Console]::Write(("`r{0:HH:mm:ss} [待机] 空闲 {1}s / 需 {2}s，还差 {3}s　" -f (Get-Date), $idleNow, $ActionIdleSeconds, $left))
             $script:waiting = $true
@@ -602,15 +612,31 @@ while ((Get-Date) -lt $deadline) {
         }
         if ($script:waiting) { Write-Host ""; $script:waiting = $false }
 
-        # 先看任务栏的红点：没有未读就连窗口都不用恢复，保持最小化
-        $pink = [App]::TaskbarPink()
-        if ($pink -ge 0 -and $pink -lt 50) {
-            if (-not $script:quietLogged) { Write-Host "[安静] 任务栏没有红点，保持最小化"; $script:quietLogged = $true }
+        # 只看两处红点：①窗口左上角绿色聊天图标 ②会话列表每一行
+        # 窗口缩着时看不到这两处，先用任务栏图标判断要不要恢复出来
+        if ([App]::IsIconic($h)) {
+            $pink = [App]::TaskbarPink()
+            if (-not (($pink -ge 50))) {
+                if (-not $script:quietLogged) { Write-Host "[安静] 没有新消息，保持最小化"; $script:quietLogged = $true }
+                Start-Sleep -Milliseconds 1500
+                continue
+            }
+            [App]::Restore($h)
+            Start-Sleep -Milliseconds 1200
+            $r = Get-Rect
+        }
+
+        $r = Get-Rect
+        $iconRed = Count-Red $r
+        $rowRed = Find-RedRow $r
+        $hasUnread = (($iconRed -gt 20) -or ($rowRed -ne $null))
+        if (-not $hasUnread) {
+            if (-not $script:quietLogged) { Write-Host "[安静] 左上角图标和会话列表都没有红点"; $script:quietLogged = $true }
             Start-Sleep -Milliseconds 1500
             continue
         }
         $script:quietLogged = $false
-
+        Write-Host "[红点] 图标 $iconRed px / 列表行 $(if ($rowRed) { "y=$rowRed" } else { "无" })"
         # 有红点：把窗口恢复出来干活，干完再缩回去
         [App]::Restore($h)
         Start-Sleep -Milliseconds 1200
@@ -629,8 +655,8 @@ while ((Get-Date) -lt $deadline) {
 
         $target = $null
         $red = Count-Red $r
-
-$redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
+        if ($rowRed) { $red = [Math]::Max($red, 25) }   # 列表有红点也算有未读
+        $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
         if ($red -gt 20 -and $redDue) {
             $script:lastRedCheck = Get-Date
             # 有红点：点输入框看看是不是本会话；不是就去列表里找红点那一行
@@ -690,15 +716,15 @@ $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
                 Add-Content -Path (Join-Path $root '群消息记录.txt') -Value ((Get-Date -Format 'MM-dd HH:mm') + '|' + $title + '|' + $last.Text) -Encoding UTF8
             }
             # 绿色气泡是我这边发的；如果内容不是我生成的，那就是本人在手机上回了
+            # 绿色气泡是这边发的；内容不是我生成的就当作本人回了，重新计时
             if ($last -and $last.Self) {
                 $norm = ($last.Text -replace '\s', '')
                 if ($norm -and -not $sentSet.ContainsKey($norm)) {
-                    Write-Host "[你在回] 检测到本人发言「$($last.Text)」，重新计时"
+                    if ($last.Text -ne $lastSeen) {
+                        Write-Host "[你在回] 检测到本人发言「$($last.Text)」，重新计时"
+                    }
                     $script:lastActivity = Get-Date
                     $pending = $null
-                    $lastSeen = $last.Text
-                    Start-Sleep -Milliseconds 1000
-                    continue
                 }
             }
 
@@ -721,15 +747,16 @@ $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
                 $away = if ($AssumeIdle -gt 0) { $GateSeconds } else { [Math]::Min([int]$idleNow, $GateSeconds) }
                 $pending = [pscustomobject]@{ Text = $last.Text; Time = (Get-Date).AddSeconds(-$away); Title = $title }
                 $script:lastMsgAt = Get-Date
+            $script:takenOver = $true
                 Write-Host "[收到] $($last.Text)（$title）"
             }
         }
     }
-    # 两处红点都清干净（左上角图标 + 会话列表），并且连续 5 分钟没新消息，才最小化
-    $pinkNow = [App]::TaskbarPink()
-    $rowNow = Find-RedRow $r
-    $allClear = ($pinkNow -ge 0) -and ($pinkNow -lt 50) -and (-not $rowNow)
+    # 左上角图标和会话列表都没红点、且 5 分钟没新消息，才最小化
     $quietMin = ((Get-Date) - $script:lastMsgAt).TotalSeconds / 60
+    $iconNow = Count-Red $r
+    $rowNow = Find-RedRow $r
+    $allClear = (($iconNow -lt 20) -and (-not $rowNow))
     if ((-not $pending) -and $allClear -and ($quietMin -ge 5)) {
         if (-not $script:minimized) {
             [App]::Minimize($h)
@@ -739,7 +766,7 @@ $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
     } else {
         $script:minimized = $false
     }
-    Start-Sleep -Milliseconds 1500
+    if ($script:takenOver) { Start-Sleep -Seconds 10 } else { Start-Sleep -Milliseconds 1500 }
 }
 
 Remove-Item $tmp -Force -ErrorAction SilentlyContinue
