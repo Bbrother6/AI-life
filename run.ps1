@@ -215,6 +215,20 @@ function Ocr-Shot($x, $y, $w, $ht) {
     return Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
 }
 
+function Safe-ClickPx($r, $offX, $fy, $label) {
+    # 横向用固定像素（左侧栏宽度不随窗口缩放），纵向用比例
+    if ([App]::UserActive()) { Write-Host "[让路] 你在操作，这次不动鼠标"; return $false }
+    $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
+    $x = $r.Left + $offX
+    $y = $r.Top + [int]($ht * $fy)
+    if (-not [App]::PointOn($h, $x, $y)) {
+        [void][App]::SetForegroundWindow($h)
+        Start-Sleep -Milliseconds 400
+        if (-not [App]::PointOn($h, $x, $y)) { Write-Host "[挡住] $label 那个点不属于微信，跳过"; return $false }
+    }
+    [App]::Click($x, $y)
+    return $true
+}
 function Safe-Click($r, $fx, $fy, $label) {
     if ([App]::UserActive()) { Write-Host "[让路] 你在操作，这次不动鼠标"; return $false }
     # 只有确认这个点属于微信才点，否则先抬窗口再试，仍不行就放弃
@@ -235,7 +249,7 @@ function Safe-Click($r, $fx, $fy, $label) {
 function Count-Red($r) {
     $w = $r.Right - $r.Left; $ht = $r.Bottom - $r.Top
     if ($w -lt 300 -or $ht -lt 300) { return 0 }
-    return [App]::RedPixels(($r.Left + [int]($w*0.030)), ($r.Top + [int]($ht*0.105)), [int]($w*0.045), [int]($ht*0.045))
+    return [App]::RedPixels(($r.Left + 40), ($r.Top + [int]($ht*0.100)), 48, 48)
 }
 
 function Get-Title($r) {
@@ -462,6 +476,8 @@ $lastSeen = ''
 $script:lastActivity = Get-Date
 $script:lastMsgAt = Get-Date
 $script:takenOver = $false
+$script:activeChat = ''
+$script:activeAt = (Get-Date).AddMinutes(-10)
 $script:lastRedCheck = (Get-Date).AddMinutes(-10)
 $script:lastCursor = [App]::CursorKey()
 $script:lastFore = [App]::Fore().ToString()
@@ -612,13 +628,23 @@ while ((Get-Date) -lt $deadline) {
         }
         if ($script:waiting) { Write-Host ""; $script:waiting = $false }
 
+        # 第一次等待结束就算接管开始，之后每 20 秒巡检一次，不再等 180 秒
+        if (-not $script:takenOver) {
+            $script:takenOver = $true
+            Write-Host "[接管] 开始 20 秒一轮巡检"
+        }
+        # 正在全屏看视频/直播，人在电脑前，什么都不做
+        if ($watching) {
+            if ($script:takenOver) { Start-Sleep -Seconds 20 } else { Start-Sleep -Seconds 5 }
+            continue
+        }
         # 只看两处红点：①窗口左上角绿色聊天图标 ②会话列表每一行
         # 窗口缩着时看不到这两处，先用任务栏图标判断要不要恢复出来
         if ([App]::IsIconic($h)) {
             $pink = [App]::TaskbarPink()
             if (-not (($pink -ge 50))) {
                 if (-not $script:quietLogged) { Write-Host "[安静] 没有新消息，保持最小化"; $script:quietLogged = $true }
-                Start-Sleep -Milliseconds 1500
+                if ($script:takenOver) { Start-Sleep -Seconds 20 } else { Start-Sleep -Seconds 3 }
                 continue
             }
             [App]::Restore($h)
@@ -629,20 +655,26 @@ while ((Get-Date) -lt $deadline) {
         $r = Get-Rect
         $iconRed = Count-Red $r
         $rowRed = Find-RedRow $r
-        $hasUnread = (($iconRed -gt 20) -or ($rowRed -ne $null))
+        $pink = [App]::TaskbarPink()
+        $hasUnread = (($iconRed -gt 20) -or ($rowRed -ne $null) -or ($pink -ge 50))
         if (-not $hasUnread) {
             if (-not $script:quietLogged) { Write-Host "[安静] 左上角图标和会话列表都没有红点"; $script:quietLogged = $true }
-            Start-Sleep -Milliseconds 1500
+            if ($script:takenOver) { Start-Sleep -Seconds 20 } else { Start-Sleep -Seconds 3 }
             continue
         }
         $script:quietLogged = $false
-        Write-Host "[红点] 图标 $iconRed px / 列表行 $(if ($rowRed) { "y=$rowRed" } else { "无" })"
+        Write-Host "[红点] 图标 $iconRed px / 列表行 $(if ($rowRed) { "y=$rowRed" } else { "无" }) / 任务栏 $pink px"
         # 有红点：把窗口恢复出来干活，干完再缩回去
         [App]::Restore($h)
         Start-Sleep -Milliseconds 1200
         $r = Get-Rect
         $w0 = $r.Right - $r.Left; $h0 = $r.Bottom - $r.Top
-        $visible = [App]::PointOn($h, ($r.Left + [int]($w0*0.16)), ($r.Top + [int]($h0*0.40)))
+        # 尺寸检查：只有 1298x1537 下表情包坐标才有效
+        if (($w0 -ne 1298 -or $h0 -ne 1537) -and -not $script:sizeWarned) {
+            Write-Host "[尺寸] 当前 ${w0}x${h0}，建议调成 1298x1537（否则只发文字、不发表情包）"
+            $script:sizeWarned = $true
+        }
+        $visible = [App]::PointOn($h, ($r.Left + 200), ($r.Top + [int]($h0*0.40)))
         if (-not $visible) {
             if (-not $script:warned) {
                 Write-Host "[等待] 微信被遮挡，先露出来才能看消息"
@@ -657,11 +689,17 @@ while ((Get-Date) -lt $deadline) {
         $red = Count-Red $r
         if ($rowRed) { $red = [Math]::Max($red, 25) }   # 列表有红点也算有未读
         $redDue = ((Get-Date) - $script:lastRedCheck).TotalSeconds -ge 5
-        if ($red -gt 20 -and $redDue) {
+        # 正在跟某人聊，1 分钟内不去点别的红点
+        $busy = $script:activeChat -and (((Get-Date) - $script:activeAt).TotalSeconds -lt 60)
+        if ($busy -and -not $script:busyLogged) {
+            Write-Host "[专注] 正在跟 $($script:activeChat) 聊，先不点别的红点"
+            $script:busyLogged = $true
+        } elseif (-not $busy) { $script:busyLogged = $false }
+        if ($red -gt 20 -and $redDue -and (-not $busy)) {
             $script:lastRedCheck = Get-Date
             # 有红点：点输入框看看是不是本会话；不是就去列表里找红点那一行
             $cur0 = [App]::SaveCursor()
-            [void](Safe-Click $r 0.69 0.92 '输入框')
+            [void](Safe-ClickPx $r ($r.Right - $r.Left - 140) 0.92 '输入框')
             Start-Sleep -Milliseconds 600
             [App]::RestoreCursor($cur0[0], $cur0[1])
             $red2 = Count-Red $r
@@ -675,11 +713,11 @@ while ((Get-Date) -lt $deadline) {
                 $cur1 = [App]::SaveCursor()
                 for ($try = 1; $try -le 2; $try++) {
                     if ([App]::UserActive()) { Write-Host "[让路] 你在操作，暂停双击"; break }
-                    [App]::DblClick(($r.Left + [int]($w0*0.045)), ($r.Top + [int]($h0*0.119)))
+                    [App]::DblClick(($r.Left + 62), ($r.Top + [int]($h0*0.119)))
                     Start-Sleep -Milliseconds 3000
                     $rowY = Find-RedRow $r
                     if (-not $rowY) {
-                        [void][App]::SetCursorPos(($r.Left + [int]($w0*0.16)), ($r.Top + [int]($h0*0.40)))
+                        [void][App]::SetCursorPos(($r.Left + 200), ($r.Top + [int]($h0*0.40)))
                         Start-Sleep -Milliseconds 150
                         for ($k = 0; $k -lt 6; $k++) {
                             [App]::Wheel(800)
@@ -689,10 +727,10 @@ while ((Get-Date) -lt $deadline) {
                         }
                     }
                     if ($rowY) {
-                        [App]::Click(($r.Left + [int]($w0*0.16)), $rowY)
+                        [App]::Click(($r.Left + 200), $rowY)
                         Write-Host "[双击] 第 $try 次：找到红点行 y=$rowY"
                     } else {
-                        [App]::Click(($r.Left + [int]($w0*0.045) + 56), ($r.Top + [int]($h0*0.119) + 30))
+                        [App]::Click(($r.Left + 200), ($r.Top + [int]($h0*0.115)))
                         Write-Host "[双击] 第 $try 次：滚了也没找到红点，退回点首行"
                     }
                     Start-Sleep -Milliseconds 900
@@ -747,6 +785,8 @@ while ((Get-Date) -lt $deadline) {
                 $away = if ($AssumeIdle -gt 0) { $GateSeconds } else { [Math]::Min([int]$idleNow, $GateSeconds) }
                 $pending = [pscustomobject]@{ Text = $last.Text; Time = (Get-Date).AddSeconds(-$away); Title = $title }
                 $script:lastMsgAt = Get-Date
+                $script:activeChat = $title
+                $script:activeAt = Get-Date
             $script:takenOver = $true
                 Write-Host "[收到] $($last.Text)（$title）"
             }
@@ -766,7 +806,7 @@ while ((Get-Date) -lt $deadline) {
     } else {
         $script:minimized = $false
     }
-    if ($script:takenOver) { Start-Sleep -Seconds 10 } else { Start-Sleep -Milliseconds 1500 }
+    if ($script:takenOver) { Start-Sleep -Seconds 20 } else { Start-Sleep -Milliseconds 1500 }
 }
 
 Remove-Item $tmp -Force -ErrorAction SilentlyContinue
